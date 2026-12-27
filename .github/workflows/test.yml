@@ -3,6 +3,9 @@ on:
   workflow_call: {}
   workflow_dispatch: {}
 
+permissions:
+  contents: read # Needed to check out repository
+
 jobs:
   test:
     name: Test
