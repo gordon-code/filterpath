@@ -1,10 +1,13 @@
-from collections import defaultdict
+from collections import UserDict, defaultdict
+from decimal import Decimal
+from fractions import Fraction
 from typing import Any, NamedTuple
 
 import pytest
+from loguru import logger
 
 from filterpath import get
-from filterpath._exceptions import NotPathLikeError
+from filterpath._exceptions import NoPathExistsError, NotPathLikeError
 
 
 class SomeNamedTuple(NamedTuple):
@@ -16,6 +19,17 @@ class Object:
     def __init__(self, **attrs):
         for key, value in attrs.items():
             setattr(self, key, value)
+
+
+class Unformattable:
+    def __repr__(self):
+        msg = "object should not be formatted"
+        raise AssertionError(msg)
+
+    __str__ = __repr__
+
+
+UNFORMATTABLE = Unformattable()
 
 
 @pytest.mark.parametrize(
@@ -189,3 +203,154 @@ def test_get__raises_type_error_for_non_pathlike(obj, path):
 def test_get__raises_key_error_for_unfound(obj, path):
     with pytest.raises(KeyError, match=".* does not contain path '.*'"):
         get(obj, path, raise_if_unfound=True)
+
+
+@pytest.mark.parametrize(
+    ("obj", "path", "expected"),
+    [
+        ({"a.b": {"x": 1}}, [r"a\.b", "x"], 1),
+        ({"a.b": {"x": 1}}, (r"a\.b", "x"), 1),
+        ({"a.b": {"x": {"c.d": 2}}}, [r"a\.b.x", r"c\.d"], 2),
+        ({"a": {"x": 1}}, ["a.", "x"], 1),
+    ],
+)
+def test_get__sequence_path_keeps_components_after_separator(obj, path, expected):
+    assert get(obj, path) == expected
+
+
+def test_get__sequence_path_raises_for_unfound_after_escaped_separator():
+    with pytest.raises(KeyError, match=r".* does not contain path '.*'"):
+        get({"a.b": {"x": 1}}, [r"a\.b", "missing"], raise_if_unfound=True)
+
+
+@pytest.mark.parametrize(
+    ("obj", "path", "expected"),
+    [
+        ({"a.b": [1], "a": {"b": [2]}}, r"[a\.b]", [1]),
+        ({"a.b": [{"x": 1}], "a": {"b": [{"x": 2}]}}, [r"[a\.b]", "x"], [1]),
+        ({"a\\.b": [1], "a.b": [2]}, r"[a\\\.b]", [1]),
+        ({"[0]": [1]}, r"[\[0]]", [1]),
+        ({":0": [1]}, r"[\:0]", [1]),
+        ({".a": 1}, r"\.a", 1),
+        ({"a.": 1}, r"a\.", 1),
+        ({"a.": [10, 20]}, r"a\..0", 10),
+        ({"a\\": 1}, r"a\\", 1),
+        ({"a\\": [1, 2]}, r"[a\\]", [1, 2]),
+        ({"a\\": {"b": 1}}, r"a\\.b", 1),
+        ({"": {"x": 1}}, ".x", 1),
+    ],
+)
+def test_get__filter_key_is_unescaped_once(obj, path, expected):
+    assert get(obj, path) == expected
+
+
+@pytest.mark.parametrize(
+    ("obj", "path", "expected"),
+    [
+        ([{"v": 7}, {"v": [{"id": 2}]}], "[].[v].id", [2]),
+        ({"v": 7}, "[v].id", []),
+        ({"v": 7}, "[v]", [7]),
+        ({"v": None}, "[v]", [None]),
+        ({"v": None}, "[v].a", []),
+        ({"v": "abc"}, "[v]", ["a", "b", "c"]),
+        ({"v": "abc"}, "[v].0", []),
+        ({"v": b"ab"}, "[v]", [97, 98]),
+        (["hi", {"a": 1}, None, 7], "[].a", [1]),
+        ({"a": [1, 2]}, "[[a]]", [1, 2]),
+        ([1, 2], "[[]]", [1, 2]),
+        ({"a.b": [1, 2]}, r"[[a\.b]]", [1, 2]),
+        # Zero-dimensional memoryviews are indexable, but not iterable
+        ({"a.b": memoryview(b"x").cast("B", shape=[])}, [r"[a\.b]", ()], [120]),
+        ({"a.b": memoryview(b"x").cast("B", shape=[])}, [r"[a\.b]", "missing"], []),
+    ],
+)
+def test_get__scalar_filter_result_respects_remaining_path(obj, path, expected):
+    assert get(obj, path) == expected
+
+
+@pytest.mark.parametrize(
+    ("obj", "path", "expected"),
+    [
+        (UserDict({"a": 1, "b": 2}), "[]", [1, 2]),
+        ({"m": UserDict({"a": {"x": 1}, "b": {"x": 2}})}, "[m].x", [1, 2]),
+    ],
+)
+def test_get__filters_over_mapping_values(obj, path, expected):
+    assert get(obj, path) == expected
+
+
+@pytest.mark.parametrize(
+    ("obj", "key", "expected"),
+    [
+        ({1: "one"}, 1.9, None),
+        (["zero", "one"], 1.9, None),
+        (["zero", "one"], Decimal("1.9"), None),
+        (["zero", "one"], Fraction(3, 2), None),
+        (["zero", "one"], float("inf"), None),
+        (["zero", "one"], float("-inf"), None),
+        (["zero", "one"], float("nan"), None),
+        (["zero", "one"], Decimal("Infinity"), None),
+        (["zero", "one"], Decimal("-Infinity"), None),
+        (["zero", "one"], "1.9", None),
+        ({1.9: "exact"}, 1.9, "exact"),
+        (["zero", "one"], 1.0, "one"),
+        (["zero", "one"], Decimal("1.0"), "one"),
+        (["zero", "one"], Fraction(2, 2), "one"),
+        (["zero", "one"], True, "one"),
+        (["zero", "one"], b"1", "one"),
+    ],
+)
+def test_get__fractional_key_is_not_truncated(obj, key, expected):
+    assert get(obj, [key]) == expected
+
+
+def test_get__no_path_exists_error_preserves_args_and_repr():
+    with pytest.raises(NoPathExistsError) as exc_info:
+        get({"a": 1}, "b", raise_if_unfound=True)
+
+    err = exc_info.value
+    expected_msg = "{'a': 1} does not contain path 'b'"
+    assert err.args == (expected_msg,)
+    assert str(err) == repr(expected_msg)
+    assert repr(err) == f"NoPathExistsError({expected_msg!r})"
+
+
+@pytest.mark.parametrize(
+    ("obj", "path", "default", "expected"),
+    [
+        ({"a": UNFORMATTABLE}, "a", None, UNFORMATTABLE),
+        ({UNFORMATTABLE: 1}, [UNFORMATTABLE], None, 1),
+        ([UNFORMATTABLE], "[]", None, [UNFORMATTABLE]),
+        ({"a": UNFORMATTABLE}, "[a]", None, [UNFORMATTABLE]),
+        ({}, "a", UNFORMATTABLE, UNFORMATTABLE),
+        ({"a": UNFORMATTABLE}, "missing", None, None),
+        ([{"v": UNFORMATTABLE}, {"v": [{"id": 2}]}], "[].[v].id", None, [2]),
+    ],
+    ids=["access", "key", "iterate", "scalar-filter", "default", "missing-default", "scalar-skip"],
+)
+def test_get__disabled_logging_does_not_format_objects(obj, path, default, expected):
+    records: list[str] = []
+    sink_id = logger.add(records.append, level="TRACE")
+    try:
+        # Compare outside of the `assert` so that a failure doesn't try to format the object
+        is_expected = get(obj, path, default) == expected
+    finally:
+        logger.remove(sink_id)
+    assert is_expected
+    assert records == []
+
+
+def test_get__enabled_trace_logging_formats_safely():
+    records: list[str] = []
+    sink_id = logger.add(records.append, level="TRACE")
+    logger.enable("filterpath")
+    try:
+        assert get({"{a}": {"b}": 1}}, "{a}.b}") == 1
+        assert get([{"v": 7}, {"v": [{"id": 2}]}], "[].[v].id") == [2]
+        assert get({"a": 1}, "missing", default="fallback") == "fallback"
+        with pytest.raises(NoPathExistsError):
+            get({"a": 1}, "missing", raise_if_unfound=True)
+    finally:
+        logger.disable("filterpath")
+        logger.remove(sink_id)
+    assert len(records) > 0

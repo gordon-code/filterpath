@@ -1,11 +1,16 @@
 import contextlib
-from collections.abc import Hashable
+from collections.abc import Hashable, Iterable, Mapping
+from numbers import Number
 from typing import Any
 
 from loguru import logger
 
 from ._exceptions import NoPathExistsError, NotPathLikeError
 from ._types import ObjTypes, PathTypes
+
+
+class _PathNotFoundError(KeyError):
+    """Lightweight internal miss signal to avoid eager formatting until raising NoPathExistsError."""
 
 
 def get(  # noqa: C901, PLR0915
@@ -32,51 +37,52 @@ def get(  # noqa: C901, PLR0915
     """
     escapable_sequences: frozenset[str] = frozenset({path_separator, "\\", "[", ":"})
     sentinel: object = object()
+    # Pass values to `logger.trace` as arguments, not f-strings, so they are only formatted when logging is enabled
 
     def _deep_get(_obj: ObjTypes, _path: PathTypes, container: list) -> Any | list[Any]:  # noqa: C901
         if _obj is sentinel:
             # STOP: Run out of objects to traverse
             logger.trace("out of objects: raising NoPathExistsError")
-            raise NoPathExistsError(obj, path)
+            raise _PathNotFoundError
 
         if len(_path) == 0:
             # STOP: Run out of path variables
-            logger.trace(f"out of paths: return {_obj}")
+            logger.trace("out of paths: return {}", _obj)
             return _obj
 
         if not hasattr(_obj, "__getitem__") or isinstance(_obj, str):
             # STOP: There are more path variables, but don't try traversing non-iterable or string
             logger.trace("out of iterables: raising NoPathExistsError")
-            raise NoPathExistsError(obj, path)
+            raise _PathNotFoundError
 
         key, _path, has_container = _parse_path(_path)
-        logger.trace(f"current key '{key}' and remaining path '{_path}'")
+        logger.trace("current key '{}' and remaining path '{}'", key, _path)
 
         if has_container:
             logger.trace("encountering container")
             # Strip brackets for any filtering key or function
             filter_key: str = key[1:-1]
 
-            logger.trace(f"filtering container on '{key}'")
+            logger.trace("filtering container on '{}'", key)
             try:
-                filtered_obj: Any | list[Any] = _deep_get(_obj, filter_key, container)
+                filtered_obj: Any | list[Any] = _deep_get(_obj, filter_key, [])
             except KeyError:
-                logger.trace(f"unable to filter '{_obj}' on '{filter_key}', return empty list")
+                logger.trace("unable to filter '{}' on '{}', return empty list", _obj, filter_key)
                 return container
 
-            if isinstance(filtered_obj, dict):
+            if isinstance(filtered_obj, Mapping):
                 filtered_obj = filtered_obj.values()
 
-            logger.trace(f"iterating {filtered_obj}")
+            logger.trace("iterating {}", filtered_obj)
             try:
-                filtered_obj = iter(filtered_obj)
+                items: Iterable[Any] = iter(filtered_obj)
             except TypeError:
-                logger.trace(f"{filtered_obj} not iterable, returning {filtered_obj}")
-                container.append(filtered_obj)
-                return container
+                # Not iterable, but may still be indexable by the remaining path
+                logger.trace("{} not iterable, treating as a single item", filtered_obj)
+                items = (filtered_obj,)
 
-            for item in filtered_obj:
-                logger.trace(f"getting path '{_path}' of '{item}'")
+            for item in items:
+                logger.trace("getting path '{}' of '{}'", _path, item)
                 try:
                     deep_obj: Any | list[Any] = _deep_get(item, _path, container)
                     if deep_obj is not container:
@@ -86,7 +92,7 @@ def get(  # noqa: C901, PLR0915
 
             return container
 
-        logger.trace(f"access '{key}' in {_obj}")
+        logger.trace("access '{}' in {}", key, _obj)
         return _deep_get(_get_any(_obj, key), _path, container)
 
     def _parse_path(_path: PathTypes) -> tuple[Any, PathTypes, bool]:
@@ -119,16 +125,19 @@ def get(  # noqa: C901, PLR0915
                     sliced_path: slice = slice(*(int(part) if part else None for part in parsed_path.split(":")))
                     return sliced_path, _path[idx + 1 :], False
 
-            return parsed_path, _path[idx + 1 :], has_container and parsed_path.endswith("]")
+            if has_container and parsed_path.endswith("]"):
+                # Keep escape characters, the filter key is parsed again on its own
+                return _path[:idx], _path[idx + 1 :], True
+
+            return parsed_path, _path[idx + 1 :], False
 
         # Get next from _path, operating on a list/tuple
         curr_path: Any = _path[0]
         if isinstance(curr_path, str) and path_separator in curr_path:
             # Parse the returned key for any unescaped subpaths
             curr_path, remaining_path, has_container = _parse_path(curr_path)
-            if remaining_path:
-                # Prepend the remaining subpath
-                remaining_path = [remaining_path, *_path[1:]]
+            # Prepend the remaining subpath, if any
+            remaining_path = [remaining_path, *_path[1:]] if remaining_path else _path[1:]
             return curr_path, remaining_path, has_container
         return curr_path, _path[1:], False
 
@@ -157,20 +166,23 @@ def get(  # noqa: C901, PLR0915
                     value = getattr(_obj, key)
 
         if value is sentinel and not isinstance(key, int):
-            with contextlib.suppress(ValueError, TypeError):
+            with contextlib.suppress(ValueError, TypeError, OverflowError):
                 # If the value still hasn't been found yet, try again with an integer key
-                value = _get_any(_obj, int(key))
+                int_key: int = int(key)
+                # Don't truncate fractional numbers
+                if not isinstance(key, Number) or int_key == key:
+                    value = _get_any(_obj, int_key)
 
         return value
 
     if isinstance(path, PathTypes):
         try:
             return _deep_get(obj, path, [])
-        except NoPathExistsError:
+        except _PathNotFoundError:
             if raise_if_unfound:
                 logger.trace("raise KeyError instead of returning default")
-                raise
-            logger.trace(f"return default value: {default}")
+                raise NoPathExistsError(obj, path) from None
+            logger.trace("return default value: {}", default)
             return default
     else:
         raise NotPathLikeError(path)
