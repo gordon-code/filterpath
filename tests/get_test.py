@@ -1,4 +1,5 @@
-from collections import defaultdict
+from collections import UserDict, defaultdict
+from decimal import Decimal
 from typing import Any, NamedTuple
 
 import pytest
@@ -16,6 +17,17 @@ class Object:
     def __init__(self, **attrs):
         for key, value in attrs.items():
             setattr(self, key, value)
+
+
+class Unformattable:
+    def __repr__(self):
+        msg = "object should not be formatted"
+        raise AssertionError(msg)
+
+    __str__ = __repr__
+
+
+UNFORMATTABLE = Unformattable()
 
 
 @pytest.mark.parametrize(
@@ -189,3 +201,95 @@ def test_get__raises_type_error_for_non_pathlike(obj, path):
 def test_get__raises_key_error_for_unfound(obj, path):
     with pytest.raises(KeyError, match=".* does not contain path '.*'"):
         get(obj, path, raise_if_unfound=True)
+
+
+@pytest.mark.parametrize(
+    ("obj", "path", "expected"),
+    [
+        ({"a.b": {"x": 1}}, [r"a\.b", "x"], 1),
+        ({"a.b": {"x": 1}}, (r"a\.b", "x"), 1),
+        ({"a.b": {"x": {"c.d": 2}}}, [r"a\.b.x", r"c\.d"], 2),
+        ({"a": {"x": 1}}, ["a.", "x"], 1),
+    ],
+)
+def test_get__sequence_path_keeps_components_after_separator(obj, path, expected):
+    assert get(obj, path) == expected
+
+
+def test_get__sequence_path_raises_for_unfound_after_escaped_separator():
+    with pytest.raises(KeyError, match=r".* does not contain path '.*'"):
+        get({"a.b": {"x": 1}}, [r"a\.b", "missing"], raise_if_unfound=True)
+
+
+@pytest.mark.parametrize(
+    ("obj", "path", "expected"),
+    [
+        ({"a.b": [1], "a": {"b": [2]}}, r"[a\.b]", [1]),
+        ({"a.b": [{"x": 1}], "a": {"b": [{"x": 2}]}}, [r"[a\.b]", "x"], [1]),
+        ({"a\\.b": [1], "a.b": [2]}, r"[a\\\.b]", [1]),
+        ({"[0]": [1]}, r"[\[0]]", [1]),
+        ({":0": [1]}, r"[\:0]", [1]),
+    ],
+)
+def test_get__filter_key_is_unescaped_once(obj, path, expected):
+    assert get(obj, path) == expected
+
+
+@pytest.mark.parametrize(
+    ("obj", "path", "expected"),
+    [
+        ([{"v": 7}, {"v": [{"id": 2}]}], "[].[v].id", [2]),
+        ({"v": 7}, "[v].id", []),
+        ({"v": 7}, "[v]", [7]),
+        # Zero-dimensional memoryviews are indexable, but not iterable
+        ({"a.b": memoryview(b"x").cast("B", shape=[])}, [r"[a\.b]", ()], [120]),
+        ({"a.b": memoryview(b"x").cast("B", shape=[])}, [r"[a\.b]", "missing"], []),
+    ],
+)
+def test_get__scalar_filter_result_respects_remaining_path(obj, path, expected):
+    assert get(obj, path) == expected
+
+
+@pytest.mark.parametrize(
+    ("obj", "path", "expected"),
+    [
+        (UserDict({"a": 1, "b": 2}), "[]", [1, 2]),
+        ({"m": UserDict({"a": {"x": 1}, "b": {"x": 2}})}, "[m].x", [1, 2]),
+    ],
+)
+def test_get__filters_over_mapping_values(obj, path, expected):
+    assert get(obj, path) == expected
+
+
+@pytest.mark.parametrize(
+    ("obj", "key", "expected"),
+    [
+        ({1: "one"}, 1.9, None),
+        (["zero", "one"], 1.9, None),
+        (["zero", "one"], Decimal("1.9"), None),
+        ({1.9: "exact"}, 1.9, "exact"),
+        (["zero", "one"], 1.0, "one"),
+        (["zero", "one"], b"1", "one"),
+    ],
+)
+def test_get__fractional_key_is_not_truncated(obj, key, expected):
+    assert get(obj, [key]) == expected
+
+
+@pytest.mark.parametrize(
+    ("obj", "path", "default", "expected"),
+    [
+        ({"a": UNFORMATTABLE}, "a", None, UNFORMATTABLE),
+        ({UNFORMATTABLE: 1}, [UNFORMATTABLE], None, 1),
+        ([UNFORMATTABLE], "[]", None, [UNFORMATTABLE]),
+        ({"a": UNFORMATTABLE}, "[a]", None, [UNFORMATTABLE]),
+        ({}, "a", UNFORMATTABLE, UNFORMATTABLE),
+        ({"a": UNFORMATTABLE}, "missing", None, None),
+        ([{"v": UNFORMATTABLE}, {"v": [{"id": 2}]}], "[].[v].id", None, [2]),
+    ],
+    ids=["access", "key", "iterate", "scalar-filter", "default", "missing-default", "scalar-skip"],
+)
+def test_get__disabled_logging_does_not_format_objects(obj, path, default, expected):
+    # Compare outside of the `assert` so that a failure doesn't try to format the object
+    is_expected = get(obj, path, default) == expected
+    assert is_expected
