@@ -3,12 +3,7 @@ from ._types import ObjTypes, PathTypes
 
 class NoPathExistsError(KeyError):
     def __init__(self, obj: ObjTypes, path: PathTypes) -> None:
-        self._obj = obj
-        self._path = path
-        super().__init__()
-
-    def __str__(self) -> str:
-        return repr(f"{self._obj!r} does not contain path '{self._path}'")
+        super().__init__(f"{obj!r} does not contain path '{path}'")
 
 
 class NotPathLikeError(TypeError):

@@ -9,6 +9,10 @@ from ._exceptions import NoPathExistsError, NotPathLikeError
 from ._types import ObjTypes, PathTypes
 
 
+class _PathNotFoundError(KeyError):
+    """Lightweight internal miss signal to avoid eager formatting until raising NoPathExistsError."""
+
+
 def get(  # noqa: C901, PLR0915
     obj: ObjTypes,
     path: PathTypes,
@@ -39,7 +43,7 @@ def get(  # noqa: C901, PLR0915
         if _obj is sentinel:
             # STOP: Run out of objects to traverse
             logger.trace("out of objects: raising NoPathExistsError")
-            raise NoPathExistsError(obj, path)
+            raise _PathNotFoundError
 
         if len(_path) == 0:
             # STOP: Run out of path variables
@@ -49,7 +53,7 @@ def get(  # noqa: C901, PLR0915
         if not hasattr(_obj, "__getitem__") or isinstance(_obj, str):
             # STOP: There are more path variables, but don't try traversing non-iterable or string
             logger.trace("out of iterables: raising NoPathExistsError")
-            raise NoPathExistsError(obj, path)
+            raise _PathNotFoundError
 
         key, _path, has_container = _parse_path(_path)
         logger.trace("current key '{}' and remaining path '{}'", key, _path)
@@ -61,7 +65,7 @@ def get(  # noqa: C901, PLR0915
 
             logger.trace("filtering container on '{}'", key)
             try:
-                filtered_obj: Any | list[Any] = _deep_get(_obj, filter_key, container)
+                filtered_obj: Any | list[Any] = _deep_get(_obj, filter_key, [])
             except KeyError:
                 logger.trace("unable to filter '{}' on '{}', return empty list", _obj, filter_key)
                 return container
@@ -162,7 +166,7 @@ def get(  # noqa: C901, PLR0915
                     value = getattr(_obj, key)
 
         if value is sentinel and not isinstance(key, int):
-            with contextlib.suppress(ValueError, TypeError):
+            with contextlib.suppress(ValueError, TypeError, OverflowError):
                 # If the value still hasn't been found yet, try again with an integer key
                 int_key: int = int(key)
                 # Don't truncate fractional numbers
@@ -174,10 +178,10 @@ def get(  # noqa: C901, PLR0915
     if isinstance(path, PathTypes):
         try:
             return _deep_get(obj, path, [])
-        except NoPathExistsError:
+        except _PathNotFoundError:
             if raise_if_unfound:
                 logger.trace("raise KeyError instead of returning default")
-                raise
+                raise NoPathExistsError(obj, path) from None
             logger.trace("return default value: {}", default)
             return default
     else:

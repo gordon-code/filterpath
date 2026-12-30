@@ -1,11 +1,13 @@
 from collections import UserDict, defaultdict
 from decimal import Decimal
+from fractions import Fraction
 from typing import Any, NamedTuple
 
 import pytest
+from loguru import logger
 
 from filterpath import get
-from filterpath._exceptions import NotPathLikeError
+from filterpath._exceptions import NoPathExistsError, NotPathLikeError
 
 
 class SomeNamedTuple(NamedTuple):
@@ -229,6 +231,13 @@ def test_get__sequence_path_raises_for_unfound_after_escaped_separator():
         ({"a\\.b": [1], "a.b": [2]}, r"[a\\\.b]", [1]),
         ({"[0]": [1]}, r"[\[0]]", [1]),
         ({":0": [1]}, r"[\:0]", [1]),
+        ({".a": 1}, r"\.a", 1),
+        ({"a.": 1}, r"a\.", 1),
+        ({"a.": [10, 20]}, r"a\..0", 10),
+        ({"a\\": 1}, r"a\\", 1),
+        ({"a\\": [1, 2]}, r"[a\\]", [1, 2]),
+        ({"a\\": {"b": 1}}, r"a\\.b", 1),
+        ({"": {"x": 1}}, ".x", 1),
     ],
 )
 def test_get__filter_key_is_unescaped_once(obj, path, expected):
@@ -241,6 +250,15 @@ def test_get__filter_key_is_unescaped_once(obj, path, expected):
         ([{"v": 7}, {"v": [{"id": 2}]}], "[].[v].id", [2]),
         ({"v": 7}, "[v].id", []),
         ({"v": 7}, "[v]", [7]),
+        ({"v": None}, "[v]", [None]),
+        ({"v": None}, "[v].a", []),
+        ({"v": "abc"}, "[v]", ["a", "b", "c"]),
+        ({"v": "abc"}, "[v].0", []),
+        ({"v": b"ab"}, "[v]", [97, 98]),
+        (["hi", {"a": 1}, None, 7], "[].a", [1]),
+        ({"a": [1, 2]}, "[[a]]", [1, 2]),
+        ([1, 2], "[[]]", [1, 2]),
+        ({"a.b": [1, 2]}, r"[[a\.b]]", [1, 2]),
         # Zero-dimensional memoryviews are indexable, but not iterable
         ({"a.b": memoryview(b"x").cast("B", shape=[])}, [r"[a\.b]", ()], [120]),
         ({"a.b": memoryview(b"x").cast("B", shape=[])}, [r"[a\.b]", "missing"], []),
@@ -267,13 +285,34 @@ def test_get__filters_over_mapping_values(obj, path, expected):
         ({1: "one"}, 1.9, None),
         (["zero", "one"], 1.9, None),
         (["zero", "one"], Decimal("1.9"), None),
+        (["zero", "one"], Fraction(3, 2), None),
+        (["zero", "one"], float("inf"), None),
+        (["zero", "one"], float("-inf"), None),
+        (["zero", "one"], float("nan"), None),
+        (["zero", "one"], Decimal("Infinity"), None),
+        (["zero", "one"], Decimal("-Infinity"), None),
+        (["zero", "one"], "1.9", None),
         ({1.9: "exact"}, 1.9, "exact"),
         (["zero", "one"], 1.0, "one"),
+        (["zero", "one"], Decimal("1.0"), "one"),
+        (["zero", "one"], Fraction(2, 2), "one"),
+        (["zero", "one"], True, "one"),
         (["zero", "one"], b"1", "one"),
     ],
 )
 def test_get__fractional_key_is_not_truncated(obj, key, expected):
     assert get(obj, [key]) == expected
+
+
+def test_get__no_path_exists_error_preserves_args_and_repr():
+    with pytest.raises(NoPathExistsError) as exc_info:
+        get({"a": 1}, "b", raise_if_unfound=True)
+
+    err = exc_info.value
+    expected_msg = "{'a': 1} does not contain path 'b'"
+    assert err.args == (expected_msg,)
+    assert str(err) == repr(expected_msg)
+    assert repr(err) == f"NoPathExistsError({expected_msg!r})"
 
 
 @pytest.mark.parametrize(
@@ -290,6 +329,28 @@ def test_get__fractional_key_is_not_truncated(obj, key, expected):
     ids=["access", "key", "iterate", "scalar-filter", "default", "missing-default", "scalar-skip"],
 )
 def test_get__disabled_logging_does_not_format_objects(obj, path, default, expected):
-    # Compare outside of the `assert` so that a failure doesn't try to format the object
-    is_expected = get(obj, path, default) == expected
+    records: list[str] = []
+    sink_id = logger.add(records.append, level="TRACE")
+    try:
+        # Compare outside of the `assert` so that a failure doesn't try to format the object
+        is_expected = get(obj, path, default) == expected
+    finally:
+        logger.remove(sink_id)
     assert is_expected
+    assert records == []
+
+
+def test_get__enabled_trace_logging_formats_safely():
+    records: list[str] = []
+    sink_id = logger.add(records.append, level="TRACE")
+    logger.enable("filterpath")
+    try:
+        assert get({"{a}": {"b}": 1}}, "{a}.b}") == 1
+        assert get([{"v": 7}, {"v": [{"id": 2}]}], "[].[v].id") == [2]
+        assert get({"a": 1}, "missing", default="fallback") == "fallback"
+        with pytest.raises(NoPathExistsError):
+            get({"a": 1}, "missing", raise_if_unfound=True)
+    finally:
+        logger.disable("filterpath")
+        logger.remove(sink_id)
+    assert len(records) > 0
